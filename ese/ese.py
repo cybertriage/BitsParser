@@ -432,6 +432,9 @@ class ESENT_PAGE:
 
         return pageFlags, tagData
 
+class DamagedTable(Exception):
+    """The pages of a table don't lead to its end, so no more of its rows can be read"""
+
 class ESENT_DB:
     def __init__(self, fileData):
         self.__fileData = fileData
@@ -486,12 +489,17 @@ class ESENT_DB:
         # Adds a long value entry from the catalog and associates with the current table
         self.__tables[self.__currentTable]['LongValues'] = catalogEntry
 
-    def __getLongValues(self, pageNum):
+    def __getLongValues(self, pageNum, visited):
         """Builds a dict of all key/value mappings in the long values tree by enumerating all pages and tags"""
+
+        # In a damaged database a page can lead back to one above it
+        longValues = {}
+        if pageNum in visited:
+            return longValues
+        visited.add(pageNum)
 
         # Get the current page and process each tag in the page
         page = self.getPage(pageNum)
-        longValues = {}
         for i in range(1, page.record['FirstAvailablePageTag']):
             # Enumerate tags and skip deleted entries
             tag_flags, data = page.getTag(i)
@@ -501,7 +509,7 @@ class ESENT_DB:
             # Recursively process branch pages
             if page.record['PageFlags'] & FLAGS_LEAF == 0:
                 branchEntry = ESENT_BRANCH_ENTRY(tag_flags, data)
-                longValues.update(self.__getLongValues(branchEntry['ChildPageNumber']))
+                longValues.update(self.__getLongValues(branchEntry['ChildPageNumber'], visited))
 
             # Parse the key/value pair from leaf pages
             else:
@@ -550,8 +558,8 @@ class ESENT_DB:
                 cur_key = data_be + pack(">I", cur_offset)
                 cur_data = cursor['LongValues'].get(cur_key)
                 # If there was no more data but we still had some data, return it
-                if not cur_data and len(combined_data) > 0:
-                    return bytes(combined_data)
+                if not cur_data:
+                    return bytes(combined_data) or data
 
                 combined_data.extend(cur_data)
                 cur_offset += len(cur_data)
@@ -576,8 +584,12 @@ class ESENT_DB:
             leafEntry = ESENT_LEAF_ENTRY(flags, data)
             self.__addItem(leafEntry)
 
-    def parseCatalog(self, pageNum):
+    def parseCatalog(self, pageNum, visited=None):
         """Parse all the catalog pages starting at pageNum and adds relevant information to the table structures"""
+        visited = visited or set()
+        if pageNum in visited:
+            return
+        visited.add(pageNum)
         page = self.getPage(pageNum)
         self.parsePage(page)
 
@@ -586,7 +598,7 @@ class ESENT_DB:
             for i in range(1, page.record['FirstAvailablePageTag']):
                 flags, data = page.getTag(i)
                 branchEntry = ESENT_BRANCH_ENTRY(flags, data)
-                self.parseCatalog(branchEntry['ChildPageNumber'])
+                self.parseCatalog(branchEntry['ChildPageNumber'], visited)
 
     def getPage(self, pageNum):
         """Reads the specified page and parses headers (except on the root page)"""
@@ -616,8 +628,12 @@ class ESENT_DB:
             
         # Find the first leaf node
         pageNum = catalogEntry['FatherDataPageNumber']
+        visited = set()
         done = False
         while not done:
+            if pageNum in visited:
+                raise DamagedTable(f'Page {pageNum} leads back to itself')
+            visited.add(pageNum)
             page = self.getPage(pageNum)
             # If there are no records, return the first page
             if page.record['FirstAvailablePageTag'] <= 1:
@@ -642,13 +658,14 @@ class ESENT_DB:
         cursor['FatherDataPageNumber'] = catalogEntry['FatherDataPageNumber']
         cursor['CurrentPageData'] = page
         cursor['CurrentTag']  = 0
+        cursor['VisitedPages'] = {pageNum}
 
         # Create a mapping of the long values tree (a table that never stored a long value has none)
         longValues = cursor['TableData']['LongValues']
         if isinstance(longValues, OrderedDict):
             cursor['LongValues'] = {}
         else:
-            cursor['LongValues'] = self.__getLongValues(longValues['FatherDataPageNumber'])
+            cursor['LongValues'] = self.__getLongValues(longValues['FatherDataPageNumber'], set())
 
         return cursor
 
@@ -659,9 +676,9 @@ class ESENT_DB:
         """
         page = cursor['CurrentPageData']
 
-        # If this isn't a leaf page, move to the next page
+        # Only leaf pages have rows and are linked to each other. A page that was overwritten isn't one.
         if page.record['PageFlags'] & FLAGS_LEAF == 0:
-            return None
+            raise DamagedTable('A page with rows is not a leaf page')
 
         # Find the next non-defunct tag
         tag_flags = None
@@ -698,18 +715,19 @@ class ESENT_DB:
         tag = self.__getNextTag(cursor)
 
         # If there are no more tags on this page, try the next page
-        if tag is None:
-            page = cursor['CurrentPageData']
-            if page.record['NextPageNumber'] == 0:
+        while tag is None:
+            pageNum = cursor['CurrentPageData'].record['NextPageNumber']
+            if pageNum == 0:
                 return None
-            else:
-                cursor['CurrentPageData'] = self.getPage(page.record['NextPageNumber'])
-                cursor['CurrentTag'] = 0
-                return self.getNextRow(cursor)
+            if pageNum in cursor['VisitedPages']:
+                raise DamagedTable(f'Page {pageNum} is linked twice')
+            cursor['VisitedPages'].add(pageNum)
+            cursor['CurrentPageData'] = self.getPage(pageNum)
+            cursor['CurrentTag'] = 1
+            tag = self.__getNextTag(cursor)
 
-        # Otherwise, parse the current tag data into a record (resolving columns, long values, etc.)
-        else:
-            return self.__tagToRecord(cursor, tag['EntryData'])
+        # Parse the current tag data into a record (resolving columns, long values, etc.)
+        return self.__tagToRecord(cursor, tag['EntryData'])
 
     def __tagToRecord(self, cursor, tag):
         # So my brain doesn't forget, the data record is composed of:

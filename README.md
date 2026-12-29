@@ -40,6 +40,8 @@ By default BitsParser will output the parsing results in JSON format to stdout. 
 
 By default BitsParser will only parse and output active jobs and files.  To carve deleted entries from the database use `--carvedb`.  To carve entries from all file types, including transaction logs, use `--carveall`.
 
+With a directory, the jobs of all its files are output together.  A job can be there more than once, in the state it had then: its last entry is the latest.  An older entry has no `Files` when they are the same as those of the last one.  `SourceFile` is the name of the file an entry comes from.
+
 ## Example
 
 Below is a simple example showing how the BitsParser tool is run and what the output looks like:
